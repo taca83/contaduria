@@ -12,6 +12,7 @@
 // hacerse desde el cliente.
 
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
+import { encodeBase64 } from "https://deno.land/std@0.224.0/encoding/base64.ts";
 
 const SUPABASE_URL = Deno.env.get("SUPABASE_URL");
 const SERVICE_ROLE_KEY = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
@@ -122,6 +123,123 @@ async function transcribirAudioWhatsapp(mediaId: string): Promise<string> {
   if (!whisperRes.ok) throw new Error(`Whisper → ${whisperRes.status}: ${whisperRaw}`);
   const data = JSON.parse(whisperRaw);
   return data.text || "";
+}
+
+// --- Helper: descargar una imagen de WhatsApp como base64 ---
+async function descargarImagenWhatsapp(mediaId: string): Promise<{ base64: string; mimeType: string }> {
+  const metaRes = await fetch(`https://graph.facebook.com/v20.0/${mediaId}`, {
+    headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` },
+  });
+  const metaRaw = await metaRes.text();
+  if (!metaRes.ok) throw new Error(`Meta media info → ${metaRes.status}: ${metaRaw}`);
+  const meta = JSON.parse(metaRaw);
+
+  const imgRes = await fetch(meta.url, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } });
+  const buf = await imgRes.arrayBuffer();
+  const base64 = encodeBase64(new Uint8Array(buf));
+  return { base64, mimeType: meta.mime_type || "image/jpeg" };
+}
+
+// --- Helper: le pide a OpenAI (con visión) que lea VARIOS movimientos de
+// una sola captura (ej. el listado de "Transacciones" de ARQ: transferencias
+// enviadas, recibidas, y cambios de divisa USDc → ARS, todos juntos). No los
+// guarda — eso lo hace el llamador, después de que la persona confirme. ---
+async function interpretarImagenMovimientos(base64: string, mimeType: string, categorias: string[]): Promise<any[]> {
+  const systemPrompt = `Sos un asistente que lee capturas de pantalla de apps de billetera/banco (por ejemplo ARQ) que muestran una LISTA de varios movimientos juntos: transferencias enviadas, transferencias recibidas, y cambios de divisa (ej. "USDc → ARS").
+
+Categorías válidas para gastos: ${categorias.join(", ")}.
+
+Por cada movimiento que veas en la imagen, devolvé un objeto con:
+- "fecha": en formato AAAA-MM-DD. Las capturas suelen mostrar la fecha como "29 jul 2026" o agrupar bajo un encabezado como "Julio 2026" — inferí el año y mes correctos a partir de eso.
+- "desc": una descripción corta y clara (ej. "A Natalia Martina Wajsman", "De Hernan Pablo Israel", "Cambio de divisa").
+- "tipo": "gasto" (plata que sale, marcada con "-"), "ingreso" (plata que entra, marcada con "+"), o "cambio" (una fila de cambio de divisa).
+- "monto": el número, siempre positivo, sin separadores de miles.
+- "moneda": "ARS" o "USD" según la moneda del monto principal de esa fila.
+- "categoria": SOLO si tipo es "gasto" — elegí la que mejor represente el gasto de la lista de categorías válidas (o "Otros" si ninguna encaja bien). Para "ingreso" o "cambio" dejá este campo en null.
+- Si tipo es "cambio": "monto"/"moneda" son el lado ORIGEN (lo que se vendió, ej. USD/USDc). Si la fila muestra explícitamente una TASA/tipo de cambio (ej. "a $1425"), ponela en "tasa" (solo el número, ej. 1425). Si NO se ve una tasa pero sí se ve claramente el monto final recibido en ARS, agregá "monto_destino" con ese valor numérico completo (ej. 786232.98). No inventes una tasa ni un monto destino si no están visibles.
+
+Ignorá movimientos que no puedas leer con confianza — es mejor omitir uno dudoso que inventar un dato.
+
+Respondé SOLO con este JSON, sin texto adicional: {"movimientos": [...]}. Si no encontrás ninguno legible, {"movimientos": []}.`;
+
+  const res = await fetch("https://api.openai.com/v1/chat/completions", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${OPENAI_API_KEY}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "gpt-4o-mini",
+      response_format: { type: "json_object" },
+      max_tokens: 2500,
+      messages: [
+        { role: "system", content: systemPrompt },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: "Extraé todos los movimientos de esta captura, como indica el system prompt." },
+            { type: "image_url", image_url: { url: `data:${mimeType};base64,${base64}` } },
+          ],
+        },
+      ],
+    }),
+  });
+  const raw = await res.text();
+  if (!res.ok) {
+    console.error("OpenAI (imagen) devolvió un error:", res.status, raw);
+    throw new Error(`OpenAI → ${res.status}: ${raw}`);
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    console.error("La respuesta de OpenAI (imagen) no fue JSON válido:", raw);
+    throw new Error("OpenAI: respuesta no-JSON (imagen)");
+  }
+  const contenido = data?.choices?.[0]?.message?.content;
+  if (!contenido) throw new Error("OpenAI: sin contenido en la respuesta (imagen)");
+  let parsed;
+  try {
+    parsed = JSON.parse(contenido);
+  } catch {
+    console.error("El contenido de OpenAI (imagen) no fue JSON válido:", contenido);
+    throw new Error("OpenAI: contenido no-JSON (imagen)");
+  }
+  return Array.isArray(parsed?.movimientos) ? parsed.movimientos : [];
+}
+
+// --- Calcula el monto final en ARS de un cambio de divisa. Preferimos
+// SIEMPRE tasa × monto (números chicos, fáciles de leer bien) por sobre
+// confiar en que la IA leyó correctamente un número grande con varios
+// puntos de miles en la imagen (eso fallaba: "$7.125.000" se leía como
+// "7.125"). Si por algún motivo no vino la tasa, caemos al monto_destino
+// que haya leído la IA directamente, como último recurso. ---
+function calcularMontoArsDeCambio(m: any): number {
+  const usd = Number(m.monto) || 0;
+  const tasa = Number(m.tasa);
+  if (tasa > 0 && usd > 0) return Math.round(usd * tasa);
+
+  const destino = Number(m.monto_destino);
+  if (destino > 0) return Math.round(destino);
+
+  return 0;
+}
+
+// --- Helper: arma el mensaje de WhatsApp que lista lo que se leyó de la
+// imagen, para que la persona confirme antes de que se guarde nada ---
+function armarMensajeConfirmacion(movimientos: any[]): string {
+  const lineas = movimientos.map((m: any, i: number) => {
+    const partes = String(m.fecha || "").split("-");
+    const fechaCorta = partes.length === 3 ? `${partes[2]}/${partes[1]}` : (m.fecha || "?");
+    if (m.tipo === "cambio") {
+      const destino = calcularMontoArsDeCambio(m).toLocaleString("es-AR");
+      const tasaTxt = Number(m.tasa) > 0 ? ` a $${m.tasa}` : "";
+      return `${i + 1}. ${fechaCorta} · ${m.desc || "Cambio de divisa"}: USD ${m.monto}${tasaTxt} → $${destino}`;
+    }
+    const signo = m.tipo === "ingreso" ? "+" : "-";
+    const catTxt = m.tipo === "gasto" && m.categoria ? ` (${m.categoria})` : "";
+    const montoTxt = Math.round(Number(m.monto || 0)).toLocaleString("es-AR");
+    return `${i + 1}. ${fechaCorta} · ${m.desc || "(sin descripción)"} · ${signo}$${montoTxt}${catTxt}`;
+  });
+  const n = movimientos.length;
+  return `📸 Encontré ${n} movimiento${n === 1 ? "" : "s"} en la imagen:\n\n${lineas.join("\n")}\n\nRespondé *SI* para cargar todos, *NO* para descartarlos, o los números de los que querés cargar (ej. 1,4,6,8).`;
 }
 
 // --- Helper: arma un snapshot resumido (para que la IA entienda qué datos
@@ -310,28 +428,183 @@ serve(async (req) => {
     const link = links[0];
     console.log(`Número vinculado a household_id=${link.household_id}, display_name=${link.display_name}`);
 
-    // 2) Texto del mensaje (directo, o transcripto si es audio)
+    // 2) Categorías del hogar (se usa tanto para imágenes como para texto)
+    const catRows = await db(`categories?household_id=eq.${link.household_id}&select=name`);
+    const categorias = (catRows || []).map((c: any) => c.name);
+
+    // 3) Si mandó una IMAGEN con varios movimientos (ej. captura de ARQ):
+    // se leen con IA pero NO se guardan todavía — quedan en
+    // whatsapp_pending_imports esperando que la persona confirme con un
+    // "SI" antes de tocar la base de datos de verdad.
+    if (mensaje.type === "image") {
+      try {
+        const { base64, mimeType } = await descargarImagenWhatsapp(mensaje.image.id);
+        const movimientos = await interpretarImagenMovimientos(base64, mimeType, categorias);
+        if (movimientos.length === 0) {
+          await enviarWhatsapp(from, "No pude reconocer ningún movimiento en esa imagen. Probá con una captura más clara, o cargalos por texto/voz.");
+          return new Response("ok", { headers: CORS_HEADERS });
+        }
+        await db("whatsapp_pending_imports", {
+          method: "POST",
+          body: JSON.stringify([{
+            id: crypto.randomUUID(),
+            household_id: link.household_id,
+            phone_number: from,
+            movimientos,
+          }]),
+        });
+        await enviarWhatsapp(from, armarMensajeConfirmacion(movimientos));
+      } catch (e) {
+        console.error("Error procesando imagen:", e);
+        await enviarWhatsapp(from, "No pude leer esa imagen. Probá de nuevo, o cargá los movimientos por texto/voz.");
+      }
+      return new Response("ok", { headers: CORS_HEADERS });
+    }
+
+    // 4) Si mandó TEXTO y hay una carga de imagen esperando confirmación
+    // para este número, interpretamos el mensaje como esa confirmación
+    // (SI/NO/números) en vez de mandarlo al clasificador general — así
+    // "si" no se interpreta como una carga o pregunta random.
+    if (mensaje.type === "text") {
+      const haceMediaHora = new Date(Date.now() - 30 * 60 * 1000).toISOString();
+      const pendientes = await db(
+        `whatsapp_pending_imports?household_id=eq.${link.household_id}&phone_number=eq.${from}&created_at=gte.${haceMediaHora}&order=created_at.desc&limit=1`
+      );
+      if (pendientes && pendientes.length > 0) {
+        const pendiente = pendientes[0];
+        const movimientosTodos: any[] = pendiente.movimientos || [];
+        const respuesta = mensaje.text.body.trim().toLowerCase();
+
+        // Convierte un movimiento leído de la imagen a una fila lista para
+        // insertar en "entries" — se usa tanto si confirma todo (SI) como
+        // si elige solo algunos por número.
+        function movimientoAFila(m: any) {
+          if (m.tipo === "cambio") {
+            const montoArs = calcularMontoArsDeCambio(m);
+            const montoUsd = Number(m.monto) || 0;
+            return {
+              id: crypto.randomUUID(),
+              household_id: link.household_id,
+              type: "cambio",
+              category: "Cambio USD→ARS",
+              amount: montoArs,
+              usd_amount: montoUsd,
+              rate: Number(m.tasa) > 0 ? Number(m.tasa) : (montoUsd > 0 ? Math.round((montoArs / montoUsd) * 100) / 100 : null),
+              descripcion: m.desc || "Cambio de divisa",
+              date: m.fecha,
+              who: link.display_name,
+              moneda: "ARS",
+              account: "ARQ",
+              origen: "whatsapp",
+            };
+          }
+          const tipo = m.tipo === "ingreso" ? "ingreso" : "gasto";
+          const categoriaFinal = tipo === "gasto" ? (categorias.includes(m.categoria) ? m.categoria : "Otros") : "Otros ingresos";
+          return {
+            id: crypto.randomUUID(),
+            household_id: link.household_id,
+            type: tipo,
+            category: categoriaFinal,
+            amount: Number(m.monto),
+            // PGRST102 ("All object keys must match"): al insertar varios
+            // objetos juntos, Supabase exige que TODOS tengan exactamente
+            // las mismas claves — si una tanda mezcla un "cambio" (que trae
+            // usd_amount/rate) con un "gasto"/"ingreso" (que antes no los
+            // traía), fallaba el insert entero. Por eso acá también se
+            // agregan, en null, aunque no apliquen.
+            usd_amount: null,
+            rate: null,
+            descripcion: m.desc || "",
+            date: m.fecha,
+            who: link.display_name,
+            moneda: "ARS",
+            account: "ARQ",
+            origen: "whatsapp",
+          };
+        }
+
+        async function cargarYResponder(movimientosElegidos: any[]) {
+          const filas = movimientosElegidos.map(movimientoAFila);
+
+          const invalidas = filas
+            .map((fila: any, i: number) => ({ fila, i }))
+            .filter(({ fila }) =>
+              !fila.date ||
+              !Number.isFinite(Number(fila.amount)) ||
+              Number(fila.amount) <= 0
+            );
+
+          if (invalidas.length > 0) {
+            const nums = invalidas.map(({ i }) => i + 1).join(", ");
+            await enviarWhatsapp(
+              from,
+              `❌ No pude guardar porque hay movimientos con datos incompletos o monto inválido (posición dentro de tu selección: ${nums}). No se cargó ninguno.`
+            );
+            return;
+          }
+
+          try {
+            await db("entries", { method: "POST", body: JSON.stringify(filas) });
+          } catch (e) {
+            // El detalle completo queda igual en los Logs de la función —
+            // pero mandamos el mensaje corto del error por WhatsApp también,
+            // para no tener que ir a buscarlo a mano cada vez.
+            console.error("Error guardando movimientos seleccionados:", e);
+            const detalle = e instanceof Error ? e.message : String(e);
+            await enviarWhatsapp(from, `❌ No pude guardar esos movimientos:\n${detalle.slice(0, 400)}`);
+            return;
+          }
+
+          await db(`whatsapp_pending_imports?id=eq.${pendiente.id}`, { method: "DELETE" });
+          await enviarWhatsapp(from, `✅ Cargué ${filas.length} movimiento${filas.length === 1 ? "" : "s"}.`);
+        }
+
+        if (/^(s|si|sí|dale|ok|okay|confirmar|listo|correcto)\.?!?$/i.test(respuesta)) {
+          await cargarYResponder(movimientosTodos);
+          return new Response("ok", { headers: CORS_HEADERS });
+        }
+        if (/^(n|no|cancelar|borrar|descartar)\.?!?$/i.test(respuesta)) {
+          await db(`whatsapp_pending_imports?id=eq.${pendiente.id}`, { method: "DELETE" });
+          await enviarWhatsapp(from, "Descartado, no cargué nada.");
+          return new Response("ok", { headers: CORS_HEADERS });
+        }
+        // ¿Escribió una lista de números? (ej. "1,4,6,8" o "1 4 6 8")
+        if (/^[\d\s,]+$/.test(respuesta) && /\d/.test(respuesta)) {
+          const numeros = [...new Set(respuesta.split(/[,\s]+/).map((n) => parseInt(n, 10)).filter((n) => n > 0))];
+          const validos = numeros.filter((n) => n <= movimientosTodos.length);
+          if (validos.length === 0) {
+            await enviarWhatsapp(from, `No reconocí ningún número válido (tenés que elegir entre 1 y ${movimientosTodos.length}). Respondé *SI*, *NO*, o los números de los que querés cargar.`);
+            return new Response("ok", { headers: CORS_HEADERS });
+          }
+          const elegidos = validos.sort((a, b) => a - b).map((n) => movimientosTodos[n - 1]);
+          await cargarYResponder(elegidos);
+          return new Response("ok", { headers: CORS_HEADERS });
+        }
+        await enviarWhatsapp(from, `Todavía tenés ${movimientosTodos.length} movimiento(s) de una imagen esperando confirmación. Respondé *SI* para cargar todos, *NO* para descartarlos, o los números de los que querés cargar (ej. 1,4,6,8).`);
+        return new Response("ok", { headers: CORS_HEADERS });
+      }
+    }
+
+    // 5) Texto del mensaje (directo, o transcripto si es audio)
     let texto = "";
     if (mensaje.type === "text") {
       texto = mensaje.text.body;
     } else if (mensaje.type === "audio") {
       texto = await transcribirAudioWhatsapp(mensaje.audio.id);
     } else {
-      await enviarWhatsapp(from, "Por ahora solo entiendo texto o notas de voz.");
+      await enviarWhatsapp(from, "Por ahora entiendo texto, notas de voz, o una captura con varios movimientos (como las de ARQ).");
       return new Response("ok", { headers: CORS_HEADERS });
     }
     console.log("Texto a interpretar:", texto);
 
-    // 3) Categorías del hogar + datos del mes (una sola consulta, se reutiliza)
-    const catRows = await db(`categories?household_id=eq.${link.household_id}&select=name`);
-    const categorias = (catRows || []).map((c: any) => c.name);
+    // 6) Datos del mes (para que la IA sepa qué se puede preguntar)
     const mesKey = new Date().toISOString().slice(0, 7);
     const entries = await db(
       `entries?household_id=eq.${link.household_id}&date=gte.${mesKey}-01&select=type,category,amount,descripcion,date,moneda,who&order=date.desc&limit=300`
     ) || [];
     const snapshot = armarSnapshot(entries);
 
-    // 4) Interpretar con OpenAI (clasifica, no suma)
+    // 7) Interpretar con OpenAI (clasifica, no suma)
     const resultado = await interpretarMensaje(texto, categorias, snapshot);
     console.log("Resultado de OpenAI:", JSON.stringify(resultado));
 
